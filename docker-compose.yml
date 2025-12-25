@@ -1,0 +1,207 @@
+version: '3.8'
+
+networks:
+  oncostream-net:
+    driver: bridge
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    hostname: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - nutrition-network
+    mem_limit: 512m
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    hostname: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    networks:
+      - nutrition-network
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s   
+      retries: 10      
+      start_period: 40s 
+
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    hostname: namenode
+    environment:
+      - CLUSTER_NAME=oncostream
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+    ports:
+      - "9870:9870"
+      - "9000:9000"
+    volumes:
+      - namenode_data:/hadoop/dfs/name
+    networks:
+      - nutrition-network
+    mem_limit: 1g
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode
+    hostname: datanode
+    environment:
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - CORE_CONF_hadoop_http_staticuser_user=root
+    volumes:
+      - datanode_data:/hadoop/dfs/data
+    depends_on:
+      - namenode
+    networks:
+      - nutrition-network
+    mem_limit: 1.5g
+
+  spark-master:
+    image: apache/spark:3.5.3
+    container_name: spark-master
+    hostname: spark-master
+    environment:
+      - SPARK_MODE=master
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+      - SPARK_RPC_ENCRYPTION_ENABLED=no
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+      - "4040:4040"
+      - "10000:10000"
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    volumes:
+      - ./spark-job:/opt/spark/work
+    networks:
+      - nutrition-network
+    mem_limit: 2g
+
+  spark-worker:
+    image: apache/spark:3.5.3
+    container_name: spark-worker
+    hostname: spark-worker
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_CORES=2
+      - SPARK_WORKER_MEMORY=1g
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    depends_on:
+      - spark-master
+    volumes:
+      - ./spark-job:/opt/spark/work
+    networks:
+      - nutrition-network
+    mem_limit: 2g
+
+  hbase:
+    image: harisekhon/hbase:2.1
+    container_name: hbase
+    hostname: hbase
+    environment:
+      - HBASE_MANAGES_ZK=false
+    ports:
+      - "16010:16010"
+      - "9090:9090"
+    volumes:
+      - ./hbase-config/hbase-site.xml:/hbase/conf/hbase-site.xml
+    entrypoint: >
+      /bin/bash -c "
+      /hbase/bin/hbase-daemon.sh start master &&
+      /hbase/bin/hbase-daemon.sh start regionserver &&
+      /hbase/bin/hbase-daemon.sh start thrift &&
+      tail -f /hbase/logs/*
+      "
+    depends_on:
+      - zookeeper
+      - namenode
+      - datanode
+    networks:
+      - nutrition-network
+    mem_limit: 2g
+    profiles:
+      - bonus
+
+
+  spark-sbt:
+    build:
+      context: ./spark-job
+      dockerfile: Dockerfile
+    container_name: spark-sbt
+    volumes:
+      - ./spark-job:/opt/spark-job
+      - sbt_cache:/root/.sbt
+      - ivy_cache:/root/.ivy2
+    working_dir: /opt/spark-job
+    networks:
+      - nutrition-network
+    command: tail -f /dev/null
+
+  producer:
+    build:
+      context: ./data-generator
+      dockerfile: Dockerfile
+    image: nutrition/producer:latest
+    container_name: nutrition-producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - KAFKA_TOPIC=ngs-raw-reads
+      - PRODUCER_RATE=${PRODUCER_RATE:-10}
+      - PRODUCER_DURATION=${PRODUCER_DURATION:-0}
+    volumes:
+      - ./data-generator:/app
+    networks:
+      - nutrition-network
+    restart: unless-stopped
+    mem_limit: 512m
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    image: nutrition/dashboard:latest
+    container_name: nutrition-dashboard
+    depends_on:
+      - hbase
+    environment:
+      - HBASE_HOST=hbase
+      - HBASE_PORT=9090
+      - HDFS_NAMENODE=hdfs://namenode:9000
+      - STREAMLIT_SERVER_PORT=8501
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./dashboard:/app
+    networks:
+      - nutrition-network
+    restart: unless-stopped
+    mem_limit: 512m
+    profiles:
+      - bonus
+
+volumes:
+  namenode_data:
+  datanode_data:
+  sbt_cache:
+  ivy_cache:

@@ -1,0 +1,3 @@
+create 'nutrition_realtime', 'cf1'
+list
+exit
